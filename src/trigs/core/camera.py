@@ -56,7 +56,11 @@ class CameraConfig:
             self.widths = self.widths.to(torch.int64)
         if self.heights.dtype not in (torch.int32, torch.int64):
             self.heights = self.heights.to(torch.int64)
-        if torch.any(self.widths <= 0) or torch.any(self.heights <= 0):
+        # gsplat takes Python dimensions. Copy this immutable metadata once.
+        self._widths_host = tuple(self.widths.tolist())
+        self._heights_host = tuple(self.heights.tolist())
+        self._rs_signs_host = None if self.rs_signs is None else tuple(self.rs_signs.tolist())
+        if any(size <= 0 for size in self._widths_host + self._heights_host):
             raise ValueError("Camera widths/heights must be positive.")
 
     def __len__(self) -> int:
@@ -82,10 +86,13 @@ class CameraConfig:
         )
 
     def width_for(self, cam_idx: int) -> int:
-        return int(self.widths[cam_idx].item())
+        return self._widths_host[cam_idx]
 
     def height_for(self, cam_idx: int) -> int:
-        return int(self.heights[cam_idx].item())
+        return self._heights_host[cam_idx]
+
+    def rs_sign_for(self, cam_idx: int) -> float:
+        return 0.0 if self._rs_signs_host is None else self._rs_signs_host[cam_idx]
 
     def size_for(self, cam_idx: int) -> tuple[int, int]:
         return self.width_for(cam_idx), self.height_for(cam_idx)

@@ -29,6 +29,8 @@ import logging
 import math
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +60,10 @@ from PIL import Image
 import json
 
 log = logging.getLogger(__name__)
+
+# Only file reads and PIL decoding run in these workers. GPU warping stays on
+# the training thread so it uses the same CUDA stream as the renderer.
+_IMAGE_IO_PREFETCH = ThreadPoolExecutor(max_workers=2, thread_name_prefix="trigs-image-io")
 
 def _apply_anchor_init_from_npz_kind(
     params,
@@ -301,6 +307,15 @@ class TrigsColmapArgs:
     foreground_cache_size: int = 300
     """LRU cache size for lazy foreground RGB tensors."""
 
+    gt_cache_vram_gib: float = 0.0
+    """Shared CUDA cache budget for corrected foregrounds and masks in GiB. 0 uses the CPU caches."""
+
+    nsight_start_step: int | None = None
+    """First optimizer step captured by Nsight Systems, starting at 1."""
+
+    nsight_steps: int = 20
+    """Number of optimizer steps in the CUDA profiling window."""
+
     static_as_dynamic: bool = False
     """Train the NPZ's static rows as dynamic rows (same whole-clip, motionless
     start). Lets relocation add and recycle background capacity at the
@@ -468,6 +483,12 @@ def _raw_warps_by_pos(parser, training_cam_ids: Sequence[int]) -> list[RawWarp |
 
 
 def _warp_raw_like_dataset(arr: np.ndarray, warp: RawWarp | None) -> np.ndarray:
+    if warp is None:
+        return arr
+    return np.ascontiguousarray(_warp_raw_tensor(arr, warp).cpu().numpy())
+
+
+def _warp_raw_tensor(arr: np.ndarray, warp: RawWarp | None) -> torch.Tensor:
     """Apply a camera's undistortion + ROI crop to a raw-frame uint8 array.
 
     Mirrors FreeTimeDataset's RGB path (bilinear grid_sample, align_corners,
@@ -475,7 +496,8 @@ def _warp_raw_like_dataset(arr: np.ndarray, warp: RawWarp | None) -> np.ndarray:
     resolution the maps were built for. Accepts [H, W] or [H, W, C].
     """
     if warp is None:
-        return arr
+        # A caller such as the evaluator may supply a read-only PIL view.
+        return torch.from_numpy(arr if arr.flags.writeable else arr.copy())
     grid, (x, y, w, h) = warp
     if arr.shape[:2] != tuple(grid.shape[:2]):
         arr = cv2.resize(arr, (grid.shape[1], grid.shape[0]), interpolation=cv2.INTER_LINEAR)
@@ -487,7 +509,43 @@ def _warp_raw_like_dataset(arr: np.ndarray, warp: RawWarp | None) -> np.ndarray:
         mode="bilinear", padding_mode="zeros", align_corners=True,
     )[0].byte()
     out = out[0] if arr.ndim == 2 else out.permute(1, 2, 0)
-    return np.ascontiguousarray(out[y:y + h, x:x + w].cpu().numpy())
+    return out[y:y + h, x:x + w]
+
+
+class _VramGTCache:
+    """Byte-bounded LRU shared by foregrounds and masks of one scene."""
+
+    def __init__(self, budget_bytes: int, device: torch.device) -> None:
+        self.budget_bytes = budget_bytes
+        self.device = device
+        self.entries: OrderedDict[tuple[str, int, int], torch.Tensor] = OrderedDict()
+        self.used_bytes = 0
+
+    def get(self, key: tuple[str, int, int]) -> torch.Tensor | None:
+        tensor = self.entries.get(key)
+        if tensor is not None:
+            self.entries.move_to_end(key)
+        return tensor
+
+    def put(self, key: tuple[str, int, int], tensor: torch.Tensor) -> torch.Tensor:
+        size = tensor.numel() * tensor.element_size()
+        if size > self.budget_bytes:
+            return tensor
+        previous = self.entries.pop(key, None)
+        if previous is not None:
+            self.used_bytes -= previous.numel() * previous.element_size()
+            del previous
+        while self.used_bytes + size > self.budget_bytes:
+            _, old = self.entries.popitem(last=False)
+            self.used_bytes -= old.numel() * old.element_size()
+            del old
+        # A cropped contiguous view can still hold an entire uncropped allocation.
+        if tensor.untyped_storage().nbytes() != size:
+            tensor = tensor.clone(memory_format=torch.contiguous_format)
+        tensor = tensor.to(self.device, non_blocking=True).contiguous()
+        self.entries[key] = tensor
+        self.used_bytes += size
+        return tensor
 
 
 class _LazyGTImages:
@@ -501,6 +559,7 @@ class _LazyGTImages:
         image_pattern: str = "{frame:06d}.jpg",
         cache_size: int = 300,
         raw_warps_by_pos: Sequence[RawWarp | None] | None = None,
+        vram_cache: _VramGTCache | None = None,
     ) -> None:
         self._images_root = Path(images_root)
         self._cam_folders_by_pos = list(cam_folders_by_pos)
@@ -509,6 +568,9 @@ class _LazyGTImages:
         self._image_pattern = str(image_pattern)
         self._cache = OrderedDict()
         self._cache_size = max(1, int(cache_size))
+        self._prefetch_futures = {}
+        self._prefetch_lock = threading.Lock()
+        self._vram_cache = vram_cache
         self._raw_warps_by_pos = (
             list(raw_warps_by_pos) if raw_warps_by_pos is not None
             else [None] * len(self._cam_folders_by_pos)
@@ -521,6 +583,33 @@ class _LazyGTImages:
         folder = self._cam_folders_by_pos[int(cam_pos)]
         source_frame = self._source_start_frame + int(frame_offset)
         return self._images_root / folder / self._image_pattern.format(frame=source_frame)
+
+    def _load_raw(self, frame_offset: int, cam_pos: int) -> np.ndarray:
+        p = self._path(frame_offset, cam_pos)
+        if not p.exists():
+            raise RuntimeError(
+                f"GT image file missing for frame_offset={frame_offset}, "
+                f"cam_pos={cam_pos}: {p}"
+            )
+        with Image.open(p) as image:
+            return np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
+
+    def prefetch(self, frame_offset: int, cam_pos: int) -> None:
+        """Read/decode the next foreground on a worker while CUDA renders."""
+        key = (int(frame_offset), int(cam_pos))
+        if key in self._cache or (
+            self._vram_cache is not None and ("foreground", *key) in self._vram_cache.entries
+        ):
+            return
+        with self._prefetch_lock:
+            if key not in self._prefetch_futures:
+                self._prefetch_futures[key] = _IMAGE_IO_PREFETCH.submit(
+                    self._load_raw, *key
+                )
+
+    def _take_prefetched(self, key: tuple[int, int]):
+        with self._prefetch_lock:
+            return self._prefetch_futures.pop(key, None)
 
     def validate_boundaries(self, n_frames: int) -> None:
         """Fail before GPU training if first/last foreground images are absent."""
@@ -550,29 +639,29 @@ class _LazyGTImages:
 
     def _get(self, frame_offset: int, cam_pos: int) -> torch.Tensor:
         key = (int(frame_offset), int(cam_pos))
+        if self._vram_cache is not None:
+            cached = self._vram_cache.get(("foreground", *key))
+            if cached is not None:
+                return cached
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
 
-        p = self._path(frame_offset, cam_pos)
-        if not p.exists():
-            raise RuntimeError(
-                f"GT image file missing for frame_offset={frame_offset}, "
-                f"cam_pos={cam_pos}: {p}"
-            )
-
-        arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
-        arr = _warp_raw_like_dataset(arr, self._raw_warps_by_pos[int(cam_pos)])
+        future = self._take_prefetched(key)
+        arr = future.result() if future is not None else self._load_raw(frame_offset, cam_pos)
         target_h, target_w = self._target_hw_by_pos[int(cam_pos)]
-        arr = self._fit_to_hw(arr, target_h, target_w)
-
-        if arr.shape[:2] != (target_h, target_w):
+        tensor = _warp_raw_tensor(arr, self._raw_warps_by_pos[int(cam_pos)])
+        if tuple(tensor.shape[:2]) != (target_h, target_w):
+            arr = self._fit_to_hw(tensor.cpu().numpy(), target_h, target_w)
+            tensor = torch.from_numpy(arr)
+        if tuple(tensor.shape[:2]) != (target_h, target_w):
             raise RuntimeError(
-                f"GT image shape still wrong after fit: path={p}, "
-                f"got={arr.shape[:2]}, expected={(target_h, target_w)}"
+                f"GT image shape still wrong after fit: path={self._path(*key)}, "
+                f"got={tuple(tensor.shape[:2])}, expected={(target_h, target_w)}"
             )
-
-        tensor = torch.from_numpy(arr).to(torch.uint8).cpu()
+        if self._vram_cache is not None:
+            return self._vram_cache.put(("foreground", *key), tensor)
+        tensor = tensor.cpu().contiguous()
 
         if len(self._cache) >= self._cache_size:
             self._cache.popitem(last=False)
@@ -948,6 +1037,8 @@ class _LazyGTMasks:
         error_on_missing: bool = True,
         missing_value: float = 0.0,
         raw_warps_by_pos: Sequence[RawWarp | None] | None = None,
+        target_hw_by_pos: Sequence[tuple[int, int]] | None = None,
+        vram_cache: _VramGTCache | None = None,
     ) -> None:
         self._item_idx: Dict[tuple, int] = {}
         self._raw_warps_by_pos = (
@@ -970,10 +1061,13 @@ class _LazyGTMasks:
         self._mask_frame_offset = int(mask_frame_offset)
         self._cache: OrderedDict = OrderedDict()
         self._cache_size = max(1, int(cache_size))
-        self._fallback_shapes: Dict[int, tuple[int, int]] = {}
+        self._fallback_shapes = dict(enumerate(target_hw_by_pos or ()))
         self._fallback_tensors: Dict[int, torch.Tensor] = {}
         self._error_on_missing = bool(error_on_missing)
         self._missing_value = float(missing_value)
+        self._prefetch_futures = {}
+        self._prefetch_lock = threading.Lock()
+        self._vram_cache = vram_cache
 
         if len(self._cam_folders_by_pos) != self._n_cameras:
             raise ValueError(
@@ -992,6 +1086,30 @@ class _LazyGTMasks:
         )
         cam_folder = self._cam_folders_by_pos[int(cam_pos)]
         return self._masks_root / cam_folder / self._mask_pattern.format(frame=frame_number)
+
+    def _load_raw_mask(self, frame_offset: int, cam_pos: int) -> np.ndarray | None:
+        path = self._mask_path(frame_offset, cam_pos)
+        if not path.exists():
+            return None
+        with Image.open(path) as image:
+            return np.asarray(image.convert("L"), dtype=np.uint8).copy()
+
+    def prefetch(self, frame_offset: int, cam_pos: int) -> None:
+        """Read/decode the next mask on a worker while CUDA renders."""
+        key = (int(frame_offset), int(cam_pos))
+        if key in self._cache or (
+            self._vram_cache is not None and ("mask", *key) in self._vram_cache.entries
+        ):
+            return
+        with self._prefetch_lock:
+            if key not in self._prefetch_futures:
+                self._prefetch_futures[key] = _IMAGE_IO_PREFETCH.submit(
+                    self._load_raw_mask, *key
+                )
+
+    def _take_prefetched(self, key: tuple[int, int]):
+        with self._prefetch_lock:
+            return self._prefetch_futures.pop(key, None)
 
     def validate_boundaries(self, n_frames: int) -> None:
         """Validate first/last mask mappings before GPU training starts."""
@@ -1055,31 +1173,35 @@ class _LazyGTMasks:
 
     def _get(self, frame_offset: int, cam_pos: int) -> torch.Tensor:
         key = (int(frame_offset), int(cam_pos))
+        if self._vram_cache is not None:
+            cached = self._vram_cache.get(("mask", *key))
+            if cached is not None:
+                return cached
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
 
         H, W = self._shape_from_dataset(frame_offset, cam_pos)
-        path = self._mask_path(frame_offset, cam_pos)
-
-        if not path.exists():
+        future = self._take_prefetched(key)
+        mask_np = future.result() if future is not None else self._load_raw_mask(frame_offset, cam_pos)
+        if mask_np is None:
             if self._error_on_missing:
+                path = self._mask_path(frame_offset, cam_pos)
                 raise FileNotFoundError(
                     f"Missing mask for frame_offset={frame_offset}, cam_pos={cam_pos}: {path}"
                 )
             return self._fallback_mask(frame_offset, cam_pos)
 
-        mask_img = Image.open(path).convert("L")
-        warp = self._raw_warps_by_pos[int(cam_pos)]
-        if warp is not None:
-            mask_img = Image.fromarray(_warp_raw_like_dataset(np.asarray(mask_img), warp))
-
+        mask = _warp_raw_tensor(mask_np, self._raw_warps_by_pos[int(cam_pos)])
         # Ensure exact render/GT resolution.
-        if mask_img.size != (W, H):
-            mask_img = mask_img.resize((W, H), Image.Resampling.BILINEAR)
-
-        mask_np = np.asarray(mask_img, dtype=np.uint8).copy()
-        mask = torch.from_numpy(mask_np).unsqueeze(-1).contiguous().cpu()
+        if tuple(mask.shape[:2]) != (H, W):
+            mask_img = Image.fromarray(mask.cpu().numpy()).resize((W, H), Image.Resampling.BILINEAR)
+            mask_np = np.asarray(mask_img, dtype=np.uint8).copy()
+            mask = torch.from_numpy(mask_np)
+        mask = mask.unsqueeze(-1)
+        if self._vram_cache is not None:
+            return self._vram_cache.put(("mask", *key), mask)
+        mask = mask.cpu().contiguous()
 
         if len(self._cache) >= self._cache_size:
             self._cache.popitem(last=False)
@@ -1473,6 +1595,8 @@ def build_colmap_scene(args: TrigsColmapArgs) -> ColmapScene:
     # training-split cameras; index them in the same order the dataset uses.
     from trigs.core.camera import CameraConfig
     training_cam_ids = dataset.camera_indices                   # original parser indices
+    if not training_cam_ids:
+        raise ValueError("No COLMAP cameras available for training")
     c2w_all = torch.from_numpy(parser.camtoworlds).float()       # [N_all, 4, 4]
     c2w = c2w_all[training_cam_ids].to(args.device)              # [n_cams, 4, 4]
     viewmats = torch.linalg.inv(c2w)                             # world→camera
@@ -1481,26 +1605,24 @@ def build_colmap_scene(args: TrigsColmapArgs) -> ColmapScene:
     first_K_by_pos: Dict[int, torch.Tensor] = {}
     first_HW_by_pos: Dict[int, tuple] = {}
     orig_to_pos = {orig: pos for pos, orig in enumerate(training_cam_ids)}
-    for i in range(len(dataset)):
+    for i, (orig, _) in enumerate(dataset.pairs):
+        pos = orig_to_pos.get(orig)
+        if pos is None or pos in first_K_by_pos:
+            continue
         s = dataset[i]
         if s is None:
-            continue
-        pos = orig_to_pos.get(int(s["camera_idx"]))
-        if pos is None or pos in first_K_by_pos:
             continue
         first_K_by_pos[pos] = torch.as_tensor(s["K"]).float()
         first_HW_by_pos[pos] = (int(s["image"].shape[0]), int(s["image"].shape[1]))
         if len(first_K_by_pos) == len(training_cam_ids):
             break
-    if not first_K_by_pos:
-        # Every sample came back None, which only happens when the frame-name
-        # template the parser detected does not match what is on disk.
+    if len(first_K_by_pos) != len(training_cam_ids):
+        missing_cameras = [orig for orig, pos in orig_to_pos.items() if pos not in first_K_by_pos]
         example = dataset._get_image_path(
             parser.campaths[training_cam_ids[0]], args.start_frame
         )
         raise RuntimeError(
-            "No K intrinsics could be read from the dataset: every "
-            f"(camera, frame) sample resolved to a missing file. Expected e.g. "
+            f"No readable images to derive intrinsics for cameras {missing_cameras}. Expected e.g. "
             f"{example} (detected {parser.frame_digits}-digit names, "
             f"'{parser.image_format}'). Check the actual file names under "
             "images/<cam>/ and remove any stray non-frame files "
@@ -1583,6 +1705,16 @@ def build_colmap_scene(args: TrigsColmapArgs) -> ColmapScene:
     # _LazyGTImages satisfies this interface but loads each image from disk
     # only when requested, keeping a small LRU cache.
     n_cameras = len(training_cam_ids)
+    budget_gib = args.gt_cache_vram_gib
+    if not math.isfinite(budget_gib) or budget_gib < 0:
+        raise ValueError("--gt-cache-vram-gib must be finite and nonnegative")
+    vram_cache = None
+    if budget_gib > 0 and (args.foregrounds_root is not None or args.masks_root is not None):
+        device = torch.device(args.device)
+        if device.type != "cuda" or not torch.cuda.is_available():
+            raise ValueError("--gt-cache-vram-gib requires a CUDA training device")
+        vram_cache = _VramGTCache(int(budget_gib * 1024**3), device)
+        log.info("Corrected foreground and mask cache: up to %.2f GiB on %s", budget_gib, device)
     all_camera_folders = _infer_camera_folders(parser, args.data_dir)
     cam_folders_by_pos = [all_camera_folders[int(orig)] for orig in training_cam_ids]
     raw_warps_by_pos = _raw_warps_by_pos(parser, training_cam_ids)
@@ -1601,6 +1733,7 @@ def build_colmap_scene(args: TrigsColmapArgs) -> ColmapScene:
             image_pattern=args.foreground_pattern,
             cache_size=args.foreground_cache_size,
             raw_warps_by_pos=raw_warps_by_pos,
+            vram_cache=vram_cache,
         )
         gt_images.validate_boundaries(n_frames)
         log.info(
@@ -1695,6 +1828,8 @@ def build_colmap_scene(args: TrigsColmapArgs) -> ColmapScene:
             error_on_missing=args.error_on_missing_mask,
             missing_value=args.mask_missing_value,
             raw_warps_by_pos=raw_warps_by_pos,
+            target_hw_by_pos=hw_by_pos,
+            vram_cache=vram_cache,
         )
         if args.error_on_missing_mask:
             gt_alphas.validate_boundaries(n_frames)
@@ -1824,8 +1959,19 @@ def resolve_target_count(args: "TrigsColmapArgs", params: dict) -> None:
 
 
 def main(args: TrigsColmapArgs | None = None) -> None:
+    print(
+        f"[TRIGS_PYTHON] executable={sys.executable} | "
+        f"version={sys.version.split()[0]} | prefix={sys.prefix}",
+        flush=True,
+    )
     if args is None:
         args = tyro.cli(TrigsColmapArgs)
+    nsight_steps = None
+    if args.nsight_start_step is not None:
+        if args.nsight_start_step < 1 or args.nsight_steps < 1:
+            raise SystemExit("--nsight-start-step and --nsight-steps must be positive")
+        start = args.nsight_start_step - 1
+        nsight_steps = range(start, start + args.nsight_steps)
     logging.basicConfig(
         level=logging.DEBUG if args.config.diagnostics else logging.INFO,
         format="%(levelname)s: %(message)s",
@@ -2100,7 +2246,7 @@ def main(args: TrigsColmapArgs | None = None) -> None:
         f"using={train_scene_extent:.6f} ({extent_mode})"
     )
 
-    trainer = TrigsTrainer(device=args.device)
+    trainer = TrigsTrainer(device=args.device, nsight_steps=nsight_steps)
 
     # Opt-in de-cohorting of initial temporal supports (see
     # TrigsTrainingConfig.temporal_init_jitter_s). Applied post-build so it
@@ -2163,8 +2309,11 @@ def main(args: TrigsColmapArgs | None = None) -> None:
                 writer=tb_writer,
             )
     finally:
-        if tb_writer is not None:
-            tb_writer.close()
+        try:
+            trainer.stop_nsight_capture()
+        finally:
+            if tb_writer is not None:
+                tb_writer.close()
 
     ckpt_path = output_path / "trigs_ckpt.pt"
     torch.save(

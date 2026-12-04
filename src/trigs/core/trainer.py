@@ -32,6 +32,8 @@ from __future__ import annotations
 import math
 import random
 import dataclasses
+from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, TYPE_CHECKING
@@ -201,6 +203,10 @@ class TrigsTrainingConfig:
     # camera is rendered at its own capture time; B=1 is single-image
     # training.
     batch_cameras: int = 20
+    # Cameras per gsplat call/backward. One keeps the serial rendering path.
+    render_batch_size: int = 1
+    # Reuse repeated views from official sampling when the loss is deterministic.
+    deduplicate_camera_batch: bool = False
     # How each step picks its frame and cameras.
     #   "epoch":    every (frame, camera) pair once per epoch, frames shuffled,
     #               ``batch_cameras`` distinct cameras per step (ours).
@@ -1308,10 +1314,42 @@ class TrigsTrainer:
     pruning. Wasted capacity is recycled by motion-guided relocation.
     """
 
-    def __init__(self, device: str = "cuda"):
+    def __init__(self, device: str = "cuda", *, nsight_steps: range | None = None):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.temporal_hierarchy = None
         self.temporal_hierarchy_last_validation_step = -1
+        if nsight_steps is not None and self.device.type != "cuda":
+            raise ValueError("Nsight capture requires a CUDA training device")
+        self._nsight_steps = nsight_steps
+        self._nsight_step = 0
+        self._nsight_active = False
+
+    def _begin_profile_step(self) -> None:
+        if self._nsight_steps is not None and self._nsight_step == self._nsight_steps.start:
+            torch.cuda.synchronize(self.device)
+            with torch.cuda.device(self.device):
+                torch.cuda.profiler.start()
+            self._nsight_active = True
+            log.info("Nsight capture: training steps %d–%d",
+                     self._nsight_steps.start + 1, self._nsight_steps.stop)
+
+    def _end_profile_step(self) -> None:
+        self._nsight_step += 1
+        if self._nsight_active and self._nsight_step == self._nsight_steps.stop:
+            self.stop_nsight_capture()
+
+    def stop_nsight_capture(self) -> None:
+        if self._nsight_active:
+            self._nsight_active = False
+            # Flush queued kernels at the capture boundary only.
+            with torch.cuda.device(self.device):
+                try:
+                    torch.cuda.synchronize(self.device)
+                finally:
+                    torch.cuda.profiler.stop()
+
+    def _profile_range(self, name: str):
+        return torch.cuda.nvtx.range(name) if self._nsight_active else nullcontext()
 
     def _slice_rowwise_params(
         self,
@@ -1736,7 +1774,7 @@ class TrigsTrainer:
                 verbose=config.verbose,
             )
 
-        optimizers = self._build_optimizers(params, config, scene_extent)
+        optimizers = self._build_optimizers(params, config, scene_extent, n_views=len(cameras))
         rigid_time_weight = self._rigid_time_weight_value(config, scene_extent, n_frames)
         nn_indices = self._compute_knn(
             self._rigid_knn_points(params, config).detach(),
@@ -1814,7 +1852,7 @@ class TrigsTrainer:
                 f"{n_frames} frames, scene_extent={scene_extent:.3f}"
             )
 
-        optimizers = self._build_optimizers(params, config, scene_extent)
+        optimizers = self._build_optimizers(params, config, scene_extent, n_views=len(cameras))
         if initial_optimizer_state:
             load_param_state(
                 optimizers, params, initial_optimizer_state, initial_optimizer_step,
@@ -3162,10 +3200,9 @@ class TrigsTrainer:
         means_t = torch.nan_to_num(means_t, nan=0.0, posinf=0.0, neginf=0.0)
         quats_t = torch.nan_to_num(quats_t, nan=0.0, posinf=0.0, neginf=0.0)
         qt_norm_sq = (quats_t * quats_t).sum(dim=-1, keepdim=True)
-        if (qt_norm_sq < 1e-16).any():
-            identity = torch.zeros_like(quats_t)
-            identity[..., 0] = 1.0
-            quats_t = torch.where(qt_norm_sq < 1e-16, identity, quats_t)
+        identity = quats_t.new_zeros(4)
+        identity[0] = 1.0
+        quats_t = torch.where(qt_norm_sq < 1e-16, identity, quats_t)
 
         return means_t, quats_t, gamma
 
@@ -3198,7 +3235,7 @@ class TrigsTrainer:
         rs_signs = getattr(cameras, "rs_signs", None)
         if rs_signs is None:
             return None
-        sign = float(rs_signs[cam_idx].item())
+        sign = cameras.rs_sign_for(cam_idx)
         if sign == 0.0:
             return None
         axis = str(getattr(config, "rs_axis", "column")).lower()
@@ -3250,7 +3287,7 @@ class TrigsTrainer:
     # Rasterization pass
     # -------------------------------------------------------------------------
 
-    def _render(
+    def _prepare_view(
         self,
         params: nn.ParameterDict,
         cameras: "CameraConfig",
@@ -3259,8 +3296,15 @@ class TrigsTrainer:
         sh_degree: int,
         config: TrigsTrainingConfig,
         step: int | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor, Dict]:
-        active_idx = self._active_idx_for_time(params, t, config, step=step)
+        active_cache: dict[float, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int]:
+        if active_cache is not None and not isinstance(t, Tensor):
+            active_idx = active_cache.get(t)
+            if active_idx is None:
+                active_idx = self._active_idx_for_time(params, t, config, step=step)
+                active_cache[t] = active_idx
+        else:
+            active_idx = self._active_idx_for_time(params, t, config, step=step)
         if active_idx.numel() == 0:
             # gsplat 1.5.3 divides means.numel() by N * 3 in its native
             # projection launcher before checking N == 0, causing SIGFPE.
@@ -3317,6 +3361,21 @@ class TrigsTrainer:
             colors = sh0.unsqueeze(1)
             sh_degree = 0
 
+        return means_t, quats_t, scales, effective_opa, colors, active_idx, gamma, sh_degree
+
+    def _render(
+        self,
+        params: nn.ParameterDict,
+        cameras: "CameraConfig",
+        cam_idx: int,
+        t: float | Tensor,
+        sh_degree: int,
+        config: TrigsTrainingConfig,
+        step: int | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Dict]:
+        means_t, quats_t, scales, effective_opa, colors, active_idx, gamma, sh_degree = (
+            self._prepare_view(params, cameras, cam_idx, t, sh_degree, config, step)
+        )
         render_colors, render_alphas, info = rasterization(
             means=means_t,
             quats=quats_t,
@@ -3343,6 +3402,71 @@ class TrigsTrainer:
         info["gamma_active"] = gamma
 
         return render_colors, render_alphas, gamma_full, info
+
+    def _render_views(
+        self,
+        params: nn.ParameterDict,
+        cameras: "CameraConfig",
+        views: list[tuple[int, float | Tensor]],
+        sh_degree: int,
+        config: TrigsTrainingConfig,
+        step: int,
+        active_cache: dict[float, Tensor],
+    ) -> tuple[Tensor, Tensor, list[tuple[Tensor, Tensor]], dict]:
+        camera_ids = [cam_idx for cam_idx, _ in views]
+        width, height = cameras.size_for(camera_ids[0])
+        first_time = views[0][1]
+        shared = not isinstance(first_time, Tensor) and all(
+            not isinstance(t, Tensor) and t == first_time for _, t in views
+        ) and (not config.rs_enabled() or all(cameras.rs_sign_for(i) == 0.0 for i in camera_ids))
+
+        # A multi-camera projection can reuse one deformation only when the
+        # capture times match and no camera needs rolling-shutter deformation.
+        prepared = [
+            self._prepare_view(params, cameras, cam_idx, t, sh_degree, config, step, active_cache)
+            for cam_idx, t in (views[:1] if shared else views)
+        ]
+        viewmats = torch.stack([cameras.viewmats[i] for i in camera_ids])
+        intrinsics = torch.stack([cameras.Ks[i] for i in camera_ids])
+        if shared or len(views) == 1:
+            means, quats, scales, opacities, colors, *_ = prepared[0]
+        else:
+            # Independent geometries use gsplat's leading batch dimension,
+            # with one camera for each geometry. In gsplat 1.5.3 the dense
+            # projection backward reduces by Gaussian index within a warp,
+            # without including the batch id. Align each geometry to 32
+            # rows so a warp cannot combine gradients across geometries.
+            max_rows = max(view[0].shape[0] for view in prepared)
+            max_rows = ((max_rows + 31) // 32) * 32
+            padded = []
+            for view, viewmat in zip(prepared, viewmats.unbind()):
+                means, quats, scales, opacities, colors, *_ = view
+                extra = max_rows - means.shape[0]
+                if extra:
+                    rot, trans = viewmat[:3, :3], viewmat[:3, 3]
+                    behind = -(trans @ rot) - rot[2]
+                    means = torch.cat((means, behind.expand(extra, -1)))
+                    quats = torch.cat((quats, quats[:1].detach().expand(extra, -1)))
+                    scales = F.pad(scales, (0, 0, 0, extra), value=1e-6)
+                    opacities = F.pad(opacities, (0, extra))
+                    colors = F.pad(colors, (0, 0, 0, 0, 0, extra))
+                padded.append((means, quats, scales, opacities, colors))
+            means, quats, scales, opacities, colors = (
+                torch.stack(items) for items in zip(*padded)
+            )
+            viewmats, intrinsics = viewmats.unsqueeze(1), intrinsics.unsqueeze(1)
+
+        rgb, alpha, info = rasterization(
+            means=means, quats=quats, scales=scales, opacities=opacities,
+            colors=colors, viewmats=viewmats, Ks=intrinsics,
+            width=width, height=height, sh_degree=prepared[0][-1], packed=False,
+        )
+        if info.get("means2d") is not None and info["means2d"].requires_grad:
+            info["means2d"].retain_grad()
+        active_gamma = [(view[5], view[6].detach()) for view in prepared]
+        if shared:
+            active_gamma *= len(views)
+        return rgb.reshape(-1, height, width, rgb.shape[-1]), alpha.reshape(-1, height, width, 1), active_gamma, info
 
     # -------------------------------------------------------------------------
     # GT caching
@@ -3388,12 +3512,16 @@ class TrigsTrainer:
         params: nn.ParameterDict,
         config: TrigsTrainingConfig,
         scene_extent: float,
+        *,
+        n_views: int | None = None,
     ) -> Dict[str, torch.optim.Optimizer]:
         temporal_betas = (
             float(config.temporal_optimizer_beta1),
             0.999,
         )
         batch = max(int(getattr(config, "batch_cameras", 1)), 1)
+        if n_views is not None:
+            batch = min(batch, max(1, n_views - len(set(config.holdout_views))))
         if not getattr(config, "batch_optimizer_scaling", True):
             batch = 1
         lr_batch = batch if getattr(config, "batch_lr_scaling", False) else 1
@@ -3631,6 +3759,8 @@ class TrigsTrainer:
         frame_idx: int,
         cam_idx: int,
         config: TrigsTrainingConfig,
+        *,
+        mask_obj: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """RGB, alpha-outside and alpha-mask losses for one rendered camera."""
         pred_color = render_colors[0]
@@ -3639,15 +3769,16 @@ class TrigsTrainer:
             pred_color = pred_color * params["cam_gain"][cam_idx] + params["cam_bias"][cam_idx]
 
         if config.masked_rgb_loss:
-            mask_obj = gt_alphas_per_frame[frame_idx][cam_idx]
+            if mask_obj is None:
+                mask_obj = gt_alphas_per_frame[frame_idx][cam_idx]
             if not torch.is_tensor(mask_obj):
                 raise RuntimeError(
                     f"masked_rgb_loss=True but gt_alphas_per_frame did not return a tensor. "
                     f"Got {type(mask_obj)}."
                 )
-            gt_mask = mask_obj.to(self.device).float()
-            if gt_mask.max() > 1.0:
-                gt_mask = gt_mask / 255.0
+            gt_mask = mask_obj.to(self.device, non_blocking=True).float()
+            # Some masks use 0/1 even as uint8. Keep the range decision on-device.
+            gt_mask = gt_mask / torch.where(gt_mask.amax() > 1.0, 255.0, 1.0)
             if gt_mask.ndim == 2:
                 gt_mask = gt_mask[..., None]
             elif gt_mask.ndim == 3 and gt_mask.shape[-1] != 1:
@@ -4996,6 +5127,15 @@ class TrigsTrainer:
         )
         if config.verbose and batch_cameras > 1:
             print(f"  Camera batch: {batch_cameras} cameras per optimizer step")
+        render_batch_size = int(config.render_batch_size)
+        if render_batch_size < 1:
+            raise ValueError("render_batch_size must be positive")
+        deduplicate_views = config.deduplicate_camera_batch and not config.masked_rgb_random_bg
+        use_serial_render = render_batch_size == 1 and not deduplicate_views
+        image_prefetch = getattr(gt_images, "prefetch", None)
+        mask_prefetch = getattr(gt_alphas_per_frame, "prefetch", None) if config.masked_rgb_loss else None
+        if config.verbose and (deduplicate_views or render_batch_size > 1):
+            print(f"  Render group: up to {render_batch_size} views, deduplicate={deduplicate_views}")
 
         frame_weights: Optional[List[float]] = None
         fast_frame_mask: Optional[Tensor] = None
@@ -5249,6 +5389,7 @@ class TrigsTrainer:
         opdiag_every = int(getattr(config, "opacity_diag_every", 0))
         opdiag: Optional[Dict[str, Tensor]] = None
         for step in iterator:
+            self._begin_profile_step()
             sh_degree = _sh_degree_for_step(config, step, max_sh_degree_runtime)
 
             if temporal_frozen and step == config.unfreeze_temporal_step:
@@ -5315,95 +5456,132 @@ class TrigsTrainer:
                 and params["means"].shape[0] > delayed_target
             )
 
-            # Each camera in the group renders at its own capture time (sync
-            # + learned offset + rolling shutter) and backpropagates its
-            # 1/B share of the photometric loss immediately, so peak memory
-            # stays at one camera's graph. Regularizers are added once below.
             n_group = len(cam_group)
-            rgb_loss_sum = 0.0
-            alpha_outside_sum = 0.0
-            alpha_mask_sum = 0.0
-            gamma = None
-            active_parts: List[Tensor] = []
-            for group_i, cam_idx in enumerate(cam_group):
-                if gt_times_per_frame is not None and gt_times_per_frame[frame_idx][cam_idx] is not None:
-                    t_base = gt_times_per_frame[frame_idx][cam_idx]
-                else:
-                    t_base = float(frame_idx) / max(config.fps, 1e-6)
+            multiplicities = (list(Counter(cam_group).items()) if deduplicate_views
+                              else [(cam_idx, 1) for cam_idx in cam_group])
+            if render_batch_size == 1 or config.masked_rgb_random_bg:
+                # Preserve the order of per-view random background draws.
+                view_buckets = [[view] for view in multiplicities]
+            else:
+                by_size = {}
+                for view in multiplicities:
+                    by_size.setdefault(cameras.size_for(view[0]), []).append(view)
+                view_buckets = [
+                    bucket[i:i + render_batch_size]
+                    for bucket in by_size.values()
+                    for i in range(0, len(bucket), render_batch_size)
+                ]
 
-                if offset_active:
-                    scale = self._camera_time_offset_scale(
-                        params, params["camera_time_offsets"].shape[0]
-                    )
-                    t = torch.tensor(t_base, device=self.device, dtype=torch.float32) \
-                        + scale[cam_idx] * params["camera_time_offsets"][cam_idx]
-                else:
-                    t = t_base
+            active_cache: dict[float, Tensor] = {}
+            active_parts: dict[int, Tensor] = {}
+            gamma = params["means"].new_zeros((params["means"].shape[0], 1))
+            photo_stats = []
+            offset_scale = (
+                self._camera_time_offset_scale(params, params["camera_time_offsets"].shape[0])
+                if offset_active else None
+            )
 
-                self._cuda_probe(f"step={step} before render frame={frame_idx} cam={cam_idx}")
+            for group_i, view_batch in enumerate(view_buckets):
+                with self._profile_range("TriGS submit image and mask prefetch"):
+                    # Submit up to two groups. Their decoded CPU images are
+                    # consumed in order, while CUDA works through this group.
+                    pending_groups = view_buckets[:2] if group_i == 0 else view_buckets[group_i + 1:group_i + 2]
+                    for pending in pending_groups:
+                        for cam_idx, _ in pending:
+                            if callable(image_prefetch):
+                                image_prefetch(frame_idx, cam_idx)
+                            if callable(mask_prefetch):
+                                mask_prefetch(frame_idx, cam_idx)
 
-                render_colors, render_alphas, cam_gamma, cam_info = self._render(
-                    params, cameras, cam_idx, t, sh_degree, config, step=step,
-                )
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
+                views = []
+                for cam_idx, _ in view_batch:
+                    t = gt_times_per_frame[frame_idx][cam_idx] if gt_times_per_frame is not None else None
+                    if t is None:
+                        t = float(frame_idx) / max(config.fps, 1e-6)
+                    if offset_active:
+                        t = t + offset_scale[cam_idx] * params["camera_time_offsets"][cam_idx]
+                    views.append((cam_idx, t))
 
-                self._cuda_probe(f"step={step} after render frame={frame_idx} cam={cam_idx}")
+                self._cuda_probe(f"step={step} before render frame={frame_idx} views={views[0][0]}")
+                with self._profile_range("TriGS deform and rasterize"):
+                    if use_serial_render:
+                        cam_idx, t = views[0]
+                        rgb, alpha, gamma_full, render_info = self._render(
+                            params, cameras, cam_idx, t, sh_degree, config, step=step,
+                        )
+                        gamma.add_(gamma_full)
+                        active_gamma = [(render_info["active_idx"], None)]
+                    else:
+                        rgb, alpha, active_gamma, render_info = self._render_views(
+                            params, cameras, views, sh_degree, config, step, active_cache,
+                        )
+                self._cuda_probe(f"step={step} after render frame={frame_idx} views={views[0][0]}")
 
-                cam_gt_rgb = gt_images[frame_idx][cam_idx].to(self.device).float().div(255.0)
+                camera_losses = []
+                for view_i, ((cam_idx, repeats), (active_idx, view_gamma)) in enumerate(
+                    zip(view_batch, active_gamma)
+                ):
+                    with self._profile_range("TriGS wait for GT, warp and upload"):
+                        cam_gt_rgb = gt_images[frame_idx][cam_idx].to(
+                            self.device, non_blocking=True,
+                        ).float().div(255.0)
+                        cam_mask = gt_alphas_per_frame[frame_idx][cam_idx] if config.masked_rgb_loss else None
 
-                self._cuda_probe(f"step={step} after gt_rgb copy frame={frame_idx} cam={cam_idx}")
+                    rgb_view, alpha_view = rgb[view_i:view_i + 1], alpha[view_i:view_i + 1]
+                    if rgb_view[0].shape != cam_gt_rgb.shape:
+                        raise RuntimeError(
+                            f"Render/GT shape mismatch before loss. frame={frame_idx}, cam={cam_idx}, "
+                            f"render={tuple(rgb_view[0].shape)}, gt={tuple(cam_gt_rgb.shape)}"
+                        )
 
-                if tuple(render_colors[0].shape) != tuple(cam_gt_rgb.shape):
-                    raise RuntimeError(
-                        f"Render/GT shape mismatch before loss. frame={frame_idx}, cam={cam_idx}, "
-                        f"render={tuple(render_colors[0].shape)}, gt={tuple(cam_gt_rgb.shape)}"
-                    )
+                    with self._profile_range("TriGS photometric loss and SSIM"):
+                        cam_rgb, cam_alpha_out, cam_alpha_mask = self._photometric_losses(
+                            params, rgb_view, alpha_view, cam_gt_rgb,
+                            gt_alphas_per_frame, frame_idx, cam_idx, config, mask_obj=cam_mask,
+                        )
+                        cam_loss = (
+                            config.lambda_render * cam_rgb
+                            + config.lambda_alpha_outside_mask * cam_alpha_out
+                            + config.lambda_alpha_mask * cam_alpha_mask
+                        )
+                        camera_losses.append(cam_loss * (repeats / n_group))
+                        photo_stats.append(torch.stack((
+                            cam_rgb.detach(), cam_alpha_out.detach(), cam_alpha_mask.detach(),
+                        )) * repeats)
+                    if view_gamma is not None:
+                        gamma.index_add_(0, active_idx, view_gamma * repeats)
+                    active_parts[id(active_idx)] = active_idx
 
-                cam_rgb, cam_alpha_out, cam_alpha_mask = self._photometric_losses(
-                    params, render_colors, render_alphas, cam_gt_rgb,
-                    gt_alphas_per_frame, frame_idx, cam_idx, config,
-                )
-                cam_loss = (
-                    config.lambda_render * cam_rgb
-                    + config.lambda_alpha_outside_mask * cam_alpha_out
-                    + config.lambda_alpha_mask * cam_alpha_mask
-                )
-                if cam_loss.requires_grad:
-                    (cam_loss / n_group).backward()
+                    if group_i == 0 and view_i == 0:
+                        cam_idx_log = cam_idx
+                        render_log = rgb_view[0].detach()
+                        gt_rgb = cam_gt_rgb
+                        info = {"n_active": active_idx.numel(), "n_total": params["means"].shape[0]}
 
-                relocation_strategy.accumulate_2d(
-                    reloc_state, cam_info, batch_size=n_group,
-                )
-                rgb_loss_sum += float(cam_rgb.detach())
-                alpha_outside_sum += float(cam_alpha_out.detach())
-                alpha_mask_sum += float(cam_alpha_mask.detach())
-                gamma = cam_gamma if gamma is None else gamma + cam_gamma
-                active_parts.append(cam_info["active_idx"])
+                with self._profile_range("TriGS photometric backward"):
+                    loss = torch.stack(camera_losses).sum()
+                    if loss.requires_grad:
+                        loss.backward()
 
-                if group_i == 0:
-                    # The first camera stands in for the step in image logs.
-                    cam_idx_log = cam_idx
-                    render_log = render_colors[0].detach()
-                    gt_rgb = cam_gt_rgb
-                    info = {
-                        "n_active": cam_info["n_active"],
-                        "n_total": cam_info["n_total"],
-                    }
-                del render_colors, render_alphas, cam_info, cam_loss
+                with self._profile_range("TriGS relocation statistics"):
+                    for view_i, ((_, repeats), (active_idx, _)) in enumerate(zip(view_batch, active_gamma)):
+                        relocation_strategy.accumulate_2d(
+                            reloc_state, {**render_info, "active_idx": active_idx},
+                            batch_size=n_group, multiplicity=repeats,
+                            view_index=None if use_serial_render else view_i,
+                        )
+                del rgb, alpha, rgb_view, alpha_view, render_info, camera_losses, cam_loss, loss
 
-            gamma = gamma / float(n_group)
-            rgb_loss = torch.tensor(rgb_loss_sum / n_group)
-            alpha_outside_loss = torch.tensor(alpha_outside_sum / n_group)
-            alpha_mask_loss = torch.tensor(alpha_mask_sum / n_group)
+            gamma.div_(n_group)
+            rgb_loss, alpha_outside_loss, alpha_mask_loss = torch.stack(photo_stats).sum(dim=0) / n_group
             photometric_total = (
                 config.lambda_render * rgb_loss
                 + config.lambda_alpha_outside_mask * alpha_outside_loss
                 + config.lambda_alpha_mask * alpha_mask_loss
             )
             step_active_idx = (
-                active_parts[0] if n_group == 1
-                else torch.unique(torch.cat(active_parts))
+                next(iter(active_parts.values())) if len(active_parts) == 1
+                else torch.unique(torch.cat(tuple(active_parts.values())))
             )
             cam_idx = cam_idx_log
 
@@ -5595,8 +5773,9 @@ class TrigsTrainer:
 
             # Separate from the per-camera backward above, so it can be a
             # constant (e.g. an all-static model with no size penalty).
-            if reg_total.requires_grad:
-                reg_total.backward()
+            with self._profile_range("TriGS regularizer backward"):
+                if reg_total.requires_grad:
+                    reg_total.backward()
             self._cuda_probe(f"step={step} after backward")
 
             self._zero_static_temporal_motion_grads(
@@ -5632,9 +5811,10 @@ class TrigsTrainer:
                 )
                 opdiag_logit_before = params["opacities"].data.reshape(-1).clone()
 
-            for opt in optimizers.values():
-                opt.step()
-                opt.zero_grad(set_to_none=True)
+            with self._profile_range("TriGS optimizer"):
+                for opt in optimizers.values():
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
 
             self._cuda_probe(
                 f"step={step} after optimizer step"
@@ -5882,14 +6062,13 @@ class TrigsTrainer:
                 ):
                     last_viewer_step = step + 1
 
-            current_mask = None
-            if gt_alphas_per_frame is not None:
-                try:
-                    current_mask = gt_alphas_per_frame[frame_idx][cam_idx].to(self.device)
-                except Exception:
-                    current_mask = None
-
             if config.verbose and step % 500 == 0:
+                current_mask = None
+                if gt_alphas_per_frame is not None:
+                    try:
+                        current_mask = gt_alphas_per_frame[frame_idx][cam_idx].to(self.device)
+                    except Exception:
+                        current_mask = None
                 psnr_metrics = compute_psnr_metrics(
                     render_log, gt_rgb, current_mask,
                     mask_threshold=config.psnr_mask_threshold, clamp=config.psnr_clamp_rgb,
@@ -6047,7 +6226,7 @@ class TrigsTrainer:
                         )
                     self._log_stats_to_tb(writer, step, params, psnr_val, t_max=t_max)
                     self._log_fixed_active_stats(writer, step, params, config, t_max=t_max)
-                
+            self._end_profile_step()
 
         metrics["final_count"] = params["means"].shape[0]
         if config.verbose and metrics.get("capacity"):
