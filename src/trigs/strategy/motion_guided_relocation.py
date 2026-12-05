@@ -301,6 +301,8 @@ class MotionGuidedRelocationStrategy(Strategy):
         state: Dict[str, Any],
         info: Dict[str, Any] | None,
         batch_size: int = 1,
+        multiplicity: int = 1,
+        view_index: int | None = None,
     ) -> None:
         """Accumulate one rendered camera's image-space gradient cue.
 
@@ -313,7 +315,18 @@ class MotionGuidedRelocationStrategy(Strategy):
         m2d = info.get("means2d")
         if m2d is None or m2d.grad is None:
             return
-        g = m2d.grad.detach().clone()
+        g = m2d.grad.detach()
+        radii = info.get("radii")
+        if view_index is not None:
+            # Flatten gsplat's leading geometry/camera dimensions. Ignore
+            # synthetic rows padded for independent geometries.
+            padded_rows = g.shape[-2]
+            n_rows = info["active_idx"].numel()
+            g = g.reshape(-1, padded_rows, 2)[view_index, :n_rows]
+            if radii is not None:
+                tail = (2,) if radii.ndim == m2d.ndim else ()
+                radii = radii.reshape(-1, padded_rows, *tail)[view_index, :n_rows]
+        g = g.clone()
         width = info.get("width")
         height = info.get("height")
         b = float(max(int(batch_size), 1))
@@ -325,7 +338,6 @@ class MotionGuidedRelocationStrategy(Strategy):
             grad_norm = grad_norm.sum(dim=0)
         grad_norm = grad_norm.reshape(-1)
 
-        radii = info.get("radii")
         if radii is not None:
             vis = radii.detach() > 0
             if vis.dim() >= 1 and vis.shape[-1] == 2 and vis.dim() == g.dim():
@@ -335,6 +347,10 @@ class MotionGuidedRelocationStrategy(Strategy):
             vis = vis.reshape(-1).to(grad_norm.dtype)
         else:
             vis = torch.ones_like(grad_norm)
+        # A combined gradient already includes the repeat weight. Visibility
+        # is a count and must be weighted independently.
+        if multiplicity != 1:
+            vis = vis * multiplicity
 
         visible_accum = state.get("visible_accum")
         active_idx = info.get("active_idx")

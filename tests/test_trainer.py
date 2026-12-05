@@ -1224,6 +1224,64 @@ def test_render_rejects_empty_temporal_selection_before_gsplat(monkeypatch, quer
     assert "frame_timestamps.json/sync.json" in message
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA gsplat")
+@pytest.mark.parametrize("times", [(0.0, 0.0), (0.0, 0.3)])
+def test_grouped_render_matches_serial_gradients_and_relocation(times):
+    from trigs.core.camera import CameraConfig
+    from trigs.strategy.motion_guided_relocation import MotionGuidedRelocationStrategy
+
+    device = "cuda"
+    torch.manual_seed(7)
+    serial = _make_params(N=4, device=device)
+    with torch.no_grad():
+        serial["means"][:, 2] += 3.0
+        serial["times"][:, 0] = torch.tensor([0.0, 0.03, 0.04, 0.3], device=device)
+        serial["log_durations"].fill_(math.log(0.03))
+    for param in serial.values():
+        param.requires_grad_(True)
+    grouped = nn.ParameterDict({k: nn.Parameter(v.detach().clone()) for k, v in serial.items()})
+
+    mats = torch.eye(4, device=device).repeat(2, 1, 1)
+    mats[1, 0, 3] = 0.05
+    intrinsics = torch.tensor(
+        [[42.0, 0.0, 16.0], [0.0, 42.0, 16.0], [0.0, 0.0, 1.0]], device=device,
+    ).repeat(2, 1, 1)
+    cameras = CameraConfig.from_matrices(mats, intrinsics, width=32, height=32)
+    trainer = TrigsTrainer(device=device)
+    config = TrigsTrainingConfig()
+    strategy = MotionGuidedRelocationStrategy(MotionGuidedRelocationConfig())
+    counts = (2, 1)
+    serial_stats = {k: torch.zeros(4, device=device) for k in ("grad_2d_accum", "visible_accum")}
+    group_stats = {k: torch.zeros_like(value) for k, value in serial_stats.items()}
+    images = []
+    for view, t in enumerate(times):
+        for repeat in range(counts[view]):
+            rgb, alpha, _, info = trainer._render(serial, cameras, view, t, 0, config)
+            if repeat == 0:
+                images.append((rgb.detach(), alpha.detach()))
+            ((rgb.square().mean() + alpha.mean()) / sum(counts)).backward()
+            strategy.accumulate_2d(serial_stats, info, batch_size=sum(counts))
+
+    rgb, alpha, active, info = trainer._render_views(
+        grouped, cameras, list(enumerate(times)), 0, config, 0, {},
+    )
+    loss = rgb.new_zeros(())
+    for view, (ref_rgb, ref_alpha) in enumerate(images):
+        torch.testing.assert_close(rgb[view:view + 1], ref_rgb)
+        torch.testing.assert_close(alpha[view:view + 1], ref_alpha)
+        loss = loss + (rgb[view].square().mean() + alpha[view].mean()) * (counts[view] / sum(counts))
+    loss.backward()
+    for view, (active_idx, _) in enumerate(active):
+        strategy.accumulate_2d(
+            group_stats, {**info, "active_idx": active_idx},
+            batch_size=sum(counts), multiplicity=counts[view], view_index=view,
+        )
+    for key in serial:
+        torch.testing.assert_close(grouped[key].grad, serial[key].grad, atol=2e-6, rtol=2e-4, msg=key)
+    for key in serial_stats:
+        torch.testing.assert_close(group_stats[key], serial_stats[key], atol=2e-6, rtol=2e-4, msg=key)
+
+
 def _fake_render(self, params, cameras, cam_idx, t, sh_degree, config, step=None):
     """Differentiable stand-in for gsplat: real deform, toy image."""
     n = int(params["means"].shape[0])

@@ -339,6 +339,22 @@ steps. Fast-frame sampling may add steps for short-lived splats; set
 `--config.frame-sampling-fast-visits 0` to disable the top-up. The checkpoint
 is written to the output directory as `trigs_ckpt.pt`.
 
+For masked foreground training, `--gt-cache-vram-gib 16` allows up to 16 GiB
+of corrected foreground and mask tensors in a shared CUDA cache.
+`--config.deduplicate-camera-batch` combines repeated camera draws with
+their original weights when the composite background is deterministic.
+`--config.render-batch-size 4` renders up to four same-size views per gsplat
+call and photometric backward. `--config.batch-cameras` still controls the
+number of draws per optimizer step.
+
+On Linux with Nsight Systems installed, capture 20 training steps beginning
+at step 101 by prefixing the training command with
+`nsys profile --trace=cuda,nvtx,osrt --sample=none --capture-range=cudaProfilerApi --capture-range-end=stop -o trigs_profile`
+and appending `--nsight-start-step 101 --nsight-steps 20`. Training continues
+after the capture window. The report includes NVTX ranges for loading and
+warping targets, rasterization, the photometric loss and backward passes,
+relocation statistics, and the optimizer.
+
 Evaluate a completed run and export PLYs with:
 
 ```bash
